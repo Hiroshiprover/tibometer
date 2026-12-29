@@ -26,14 +26,14 @@ class Client:
     def __exit__(self, *_):
         self.close()
 
-    def close(self):
+    def close(self, immediate=False):
         p, self.process = self.process, None
         self.buffer = b''
         if p is None:
             return
         try:
             p.stdin.close()
-            p.wait(timeout=3)
+            p.wait(timeout=0 if immediate else 3)
         except (OSError, subprocess.TimeoutExpired):
             p.kill()
             p.wait()
@@ -43,10 +43,10 @@ class Client:
     def send(self, message):
         self.process.stdin.write(json.dumps(message).encode() + b'\n')
 
-    def request(self, method, params):
+    def request(self, method, params, timeout=15):
         self.seq += 1
         self.send(dict(id=self.seq, method=method, params=params))
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + timeout
         with selectors.DefaultSelector() as sel:
             sel.register(self.process.stdout, selectors.EVENT_READ)
             while time.monotonic() < deadline:
@@ -85,7 +85,7 @@ class Client:
         self.request('initialize', {'clientInfo': {'name': 'tibometer', 'version': VERSION}})
         self.send({'method': 'initialized'})
 
-    def read(self):
+    def read(self, timeout=15):
         if not self.process:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             # The CLI bootstraps a new state DB by indexing CODEX_HOME. Do that
@@ -96,4 +96,4 @@ class Client:
                 finally:
                     self.close()
             self.start()
-        return self.request('account/rateLimits/read', {'excludeResetCreditDetails': True})
+        return self.request('account/rateLimits/read', {'excludeResetCreditDetails': True}, timeout)

@@ -75,7 +75,7 @@ def read_lines(db, device, stream, state, limit=None):
     return size
 
 
-def ingest(db, device, path, key, stat, checkpoint):
+def ingest(db, device, path, key, stat, checkpoint, append_only=False):
     packed = path.name.endswith('.zst')
     state, offset, signature = {}, 0, None
     with path.open('rb') as raw:
@@ -90,6 +90,8 @@ def ingest(db, device, path, key, stat, checkpoint):
                 _, _, _, pos, old, cursor = checkpoint
                 if 0 < pos <= stat.st_size and old == anchor(raw, pos):
                     state, offset = json.loads(cursor), pos
+                elif pos and append_only:
+                    raise OSError('changed prefix')
             raw.seek(offset)
             processed = read_lines(db, device, raw, state, stat.st_size - offset)
             offset += processed
@@ -104,7 +106,45 @@ def ingest(db, device, path, key, stat, checkpoint):
     return processed
 
 
-def scan(db, device, root=CODEX, replay=False):
+def scan_changes(db, device, paths, root=CODEX):
+    """Fast path for live appends. Rotation and backfill stay on the normal scan."""
+    cutoff = now() - 60_000
+    budget = 2 * 1024 * 1024
+    before = db.execute('SELECT coalesce(max(rowid),0) FROM usage_events').fetchone()[0]
+    candidates = set()
+    for path in paths:
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            candidates.update(path.glob('*.jsonl'))
+        else:
+            candidates.add(path)
+    for path in candidates:
+        try:
+            if path.is_symlink() or not path.name.endswith('.jsonl'):
+                continue
+            info = path.stat()
+            if info.st_mtime_ns // 1_000_000 < cutoff:
+                continue
+            key = digest(str(path.relative_to(root)))
+            checkpoint = db.execute('''SELECT inode,size,modified_ns,offset,anchor,cursor_json
+                                       FROM local_files WHERE file_key=?''', (key,)).fetchone()
+            if checkpoint and (info.st_ino != checkpoint[0] or info.st_size <= checkpoint[1]):
+                continue
+            offset = checkpoint[3] if checkpoint else 0
+            if info.st_size - offset > budget:
+                continue
+            with db:
+                budget -= ingest(db, device, path, key, info, checkpoint, append_only=True)
+        except OSError:
+            # The ordinary scan discovers replacement files and retries errors.
+            continue
+    return db.execute('''SELECT count(*),max(timestamp_ms) FROM usage_events
+        WHERE rowid>? AND is_auto_review=0 AND timestamp_ms BETWEEN ? AND ?''',
+                      (before, cutoff, now())).fetchone()
+
+
+def scan(db, device, root=CODEX, replay=False, recent=None):
     files = {r[0]: r[1:] for r in db.execute('SELECT * FROM local_files')} if not replay else {}
     stats = dict(files=0, changed=0, bytes=0, errors=0)
     start = now()
@@ -127,6 +167,8 @@ def scan(db, device, root=CODEX, replay=False):
                 checkpoint = files.get(key)
                 try:
                     info = path.stat()
+                    if recent is not None and name == 'sessions' and filename.endswith('.jsonl'):
+                        recent.append((info.st_mtime_ns, path, info.st_ino))
                     if checkpoint and checkpoint[:3] == (info.st_ino, info.st_size, info.st_mtime_ns):
                         continue
                     with db:

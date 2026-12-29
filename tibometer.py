@@ -17,8 +17,8 @@ import time
 
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan import scan
-from store import DB, HOME, database, live_limits, now
+from scan import CODEX, scan, scan_changes
+from store import DB, HOME, database, now
 
 LABEL = 'local.tibometer.collector'
 PLIST = Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist')
@@ -31,7 +31,7 @@ def install_program(script):
     """A source branch switch must not remove either launchd entry point."""
     RUNTIME.mkdir(parents=True, exist_ok=True, mode=0o700)
     for name in ('store.py', 'schema.sql', 'scan.py', 'rollout.py', 'quota.py',
-                 'tibometer.py', 'exchange.py', 'sync.py'):
+                 'tibometer.py', 'exchange.py', 'sync.py', 'mac_events.py', 'polling.py'):
         target = RUNTIME / name
         content = Path(__file__).with_name(name).read_bytes()
         staging = target.with_suffix('.new')
@@ -47,6 +47,8 @@ def exclusive(name, wait=False):
         try:
             fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
+            if name == 'scan':
+                raise
             raise SystemExit('Tibometer is already running this operation.')
         yield
 
@@ -86,19 +88,67 @@ def serve():
         with exclusive('scan', wait=True):
             db, device = database()
         with closing(db):
-            while not stop.is_set():
-                deadline = time.monotonic() + 60
-                quota_error = None
+            collect(db, device, client, stop)
+
+
+def collect(db, device, client, stop):
+    from mac_events import Events, clocks, continuous_ms, lid_reader, sleep_between
+    from polling import BATCH, PERIOD, Cadence, poll, record
+
+    schedule = Cadence(db)
+    read_lid = lid_reader()
+    previous = clocks()
+    paths = []
+    log_error = quota_error = None
+    with Events() as events:
+        while not stop.is_set():
+            clock = clocks()
+            tick = clock[0]
+            slept = sleep_between(previous, clock)
+            previous = clock
+            usage, latest = 0, None
+            outcome = 'limited'
+            if paths and tick >= schedule.eligible and tick < schedule.poll:
+                schedule.check = tick + BATCH
                 try:
-                    result = client.read()
-                    live_limits(db, device, now(), result)
-                except (OSError, ValueError, TypeError, AttributeError, RuntimeError, OverflowError):
-                    client.close()
-                    quota_error = 'quota_unavailable'
+                    with exclusive('scan'):
+                        usage, latest = scan_changes(db, device, paths)
+                    outcome = 'no_usage'
+                except BlockingIOError:
+                    outcome = 'busy'
+            reason, extra = schedule.decide(tick, slept, usage)
+            if reason or slept or paths:
+                lid = read_lid()
+                start = now()
+                begin = continuous_ms()
+                observed = windows = None
+                if reason:
+                    outcome, observed, windows = poll(db, device, client,
+                        short=bool(lid or extra or slept))
+                    schedule.finish(begin, extra, outcome == 'ok')
+                    quota_error = None if outcome == 'ok' else 'quota_unavailable'
+                record(db, start, reason or ('resume' if slept else 'log'), outcome,
+                       extra, slept, lid, len(paths), usage, latest, continuous_ms() - begin,
+                       observed, windows, events)
+            scanned = tick >= schedule.scan and not stop.is_set()
+            if scanned:
+                schedule.scan = tick + PERIOD
+                recent = []
                 with exclusive('scan', wait=True):
-                    result = scan(db, device)
-                    set_error(db, device, scan_error(result), quota_error)
-                stop.wait(max(0, deadline - time.monotonic()))
+                    log_error = scan_error(scan(db, device, recent=recent))
+                events.refresh(CODEX, recent)
+            if reason or scanned:
+                set_error(db, device, log_error, quota_error)
+            if stop.is_set():
+                break
+            delay, watch = schedule.wait(continuous_ms())
+            try:
+                paths = events.wait(delay, watch)
+            except OSError:
+                # Keep ordinary collection if the OS rejects the timer filter.
+                events.failed += 1
+                stop.wait(max(0, min(schedule.poll, schedule.scan) - continuous_ms()) / 1000)
+                paths = []
 
 
 def launch(*args, check=True):
@@ -175,8 +225,9 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['install', 'start', 'stop', 'uninstall', 'status',
-                                          'backfill', 'serve'])
+                                          'backfill', 'serve', 'observations'])
     parser.add_argument('--replay', action='store_true', help='reprocess all logs for backfill')
+    parser.add_argument('--darkwake', action='store_true', help='match observations to local pmset intervals')
     args = parser.parse_args()
     if args.action == 'backfill':
         backfill(args.replay)
@@ -184,6 +235,10 @@ def main():
         serve()
     elif args.action == 'status':
         status()
+    elif args.action == 'observations':
+        from polling import observations
+        with closing(sqlite3.connect(DB.as_uri() + '?mode=ro', uri=True)) as db:
+            observations(db, args.darkwake)
     else:
         manage(args.action)
 

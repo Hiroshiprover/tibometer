@@ -8,7 +8,7 @@ import sqlite3
 import time
 import uuid
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 HOME = Path.home() / 'Library/Application Support/Tibometer'
 DB = HOME / 'tibometer.sqlite3'
 TOKENS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',

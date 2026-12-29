@@ -51,6 +51,13 @@ CREATE TABLE IF NOT EXISTS local_sessions (
     session_id TEXT PRIMARY KEY, root_session_id TEXT, is_handoff INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS local_compactions (event_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS local_polls (
+    started_ms INTEGER PRIMARY KEY, trigger TEXT NOT NULL, outcome TEXT NOT NULL,
+    extra INTEGER NOT NULL, sleep_ms INTEGER NOT NULL, lid_closed INTEGER,
+    changed_files INTEGER NOT NULL, new_usage INTEGER NOT NULL, latest_usage_ms INTEGER,
+    duration_ms INTEGER NOT NULL, observed_ms INTEGER, windows INTEGER,
+    watched INTEGER NOT NULL, watch_errors INTEGER NOT NULL
+);
 CREATE VIEW IF NOT EXISTS usage_excluding_reviews AS
     SELECT * FROM usage_events WHERE is_auto_review = 0;
 PRAGMA user_version = 1;

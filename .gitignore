@@ -14,3 +14,6 @@
 !/sync.py
 !/test_collection.py
 !/test_exchange.py
+!/mac_events.py
+!/polling.py
+!/test_polling.py
