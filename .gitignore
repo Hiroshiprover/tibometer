@@ -3,3 +3,14 @@
 !/README.md
 !/SCHEMA.md
 !/TIB-EXPORT-1.md
+!/MAC.md
+!/schema.sql
+!/store.py
+!/rollout.py
+!/scan.py
+!/quota.py
+!/tibometer.py
+!/exchange.py
+!/sync.py
+!/test_collection.py
+!/test_exchange.py
